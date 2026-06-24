@@ -1035,9 +1035,15 @@ app.delete('/api/admin/institutions/:id', authMiddleware, async (req, res) => {
 // ========================
 async function start() {
   await initDB();
-  app.listen(PORT, () => {
-    console.log(`🚀 Sparkling Events API running on http://localhost:${PORT}`);
-  });
+  
+  // Only start standard Express listener if NOT running on Vercel
+  if (process.env.NODE_ENV !== 'production' || !process.env.VERCEL) {
+    app.listen(PORT, () => {
+      console.log(`🚀 Sparkling Events API running on http://localhost:${PORT}`);
+    });
+  }
 }
 
 start();
+
+module.exports = app;
