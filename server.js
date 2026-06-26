@@ -195,6 +195,40 @@ app.post('/api/admin/login', async (req, res) => {
   }
 });
 
+// Get Cloudinary signed upload parameters (protected)
+app.get('/api/admin/cloudinary-sign', authMiddleware, (req, res) => {
+  try {
+    const { folder } = req.query;
+    if (!folder) {
+      return res.status(400).json({ error: 'Folder name is required' });
+    }
+
+    const timestamp = Math.round(new Date().getTime() / 1000);
+    
+    // Sign parameters
+    const paramsToSign = {
+      timestamp,
+      folder
+    };
+
+    const signature = cloudinary.utils.api_sign_request(
+      paramsToSign,
+      process.env.CLOUDINARY_API_SECRET
+    );
+
+    res.json({
+      signature,
+      timestamp,
+      api_key: process.env.CLOUDINARY_API_KEY,
+      cloud_name: process.env.CLOUDINARY_CLOUD_NAME,
+      folder
+    });
+  } catch (err) {
+    console.error('Error generating Cloudinary signature:', err.message);
+    res.status(500).json({ error: 'Failed to generate upload signature' });
+  }
+});
+
 // Get all leads (protected)
 app.get('/api/admin/leads', authMiddleware, async (req, res) => {
   try {
@@ -221,38 +255,15 @@ app.delete('/api/admin/leads/:id', authMiddleware, async (req, res) => {
 });
 
 // Upload video (protected) - uploads to Cloudinary, saves URL to Neon DB
-app.post('/api/admin/videos', authMiddleware, upload.single('video'), async (req, res) => {
+app.post('/api/admin/videos', authMiddleware, async (req, res) => {
   try {
-    if (!req.file) {
-      return res.status(400).json({ error: 'No video file uploaded' });
+    const { title, video_url, public_id } = req.body;
+    if (!title || !video_url || !public_id) {
+      return res.status(400).json({ error: 'Title, video URL, and public ID are required' });
     }
-
-    const { title } = req.body;
-    if (!title) {
-      return res.status(400).json({ error: 'Video title is required' });
-    }
-
-    // Upload to Cloudinary using stream
-    const uploadResult = await new Promise((resolve, reject) => {
-      const uploadStream = cloudinary.uploader.upload_stream(
-        {
-          resource_type: 'video',
-          folder: 'sparkling_events',
-          transformation: [
-            { quality: 'auto', fetch_format: 'auto' },
-          ],
-        },
-        (error, result) => {
-          if (error) reject(error);
-          else resolve(result);
-        }
-      );
-
-      uploadStream.end(req.file.buffer);
-    });
 
     // Generate thumbnail URL from Cloudinary
-    const thumbnailUrl = cloudinary.url(uploadResult.public_id, {
+    const thumbnailUrl = cloudinary.url(public_id, {
       resource_type: 'video',
       format: 'jpg',
       transformation: [
@@ -261,16 +272,16 @@ app.post('/api/admin/videos', authMiddleware, upload.single('video'), async (req
       ],
     });
 
-    // Save only the URL to Neon DB (not the video data itself)
+    // Save only the URL to Neon DB
     const result = await pool.query(
       'INSERT INTO videos (title, video_url, public_id, thumbnail_url) VALUES ($1, $2, $3, $4) RETURNING *',
-      [title, uploadResult.secure_url, uploadResult.public_id, thumbnailUrl]
+      [title, video_url, public_id, thumbnailUrl]
     );
 
     res.status(201).json({ success: true, video: result.rows[0] });
   } catch (err) {
-    console.error('Error uploading video:', err.message);
-    res.status(500).json({ error: 'Failed to upload video' });
+    console.error('Error saving video metadata:', err.message);
+    res.status(500).json({ error: 'Failed to save video details' });
   }
 });
 
@@ -336,43 +347,19 @@ app.post('/api/admin/settings', authMiddleware, async (req, res) => {
   }
 });
 
-// Add a service (protected) - supports optional video file
-app.post('/api/admin/services', authMiddleware, upload.single('video'), async (req, res) => {
+// Add a service (protected) - accepts video URL and public ID from direct upload
+app.post('/api/admin/services', authMiddleware, async (req, res) => {
   try {
-    const { name, price, description, is_visible } = req.body;
+    const { name, price, description, is_visible, video_url, public_id } = req.body;
     if (!name || !price) {
       return res.status(400).json({ error: 'Name and price are required' });
-    }
-
-    let videoUrl = null;
-    let publicId = null;
-
-    if (req.file) {
-      const uploadResult = await new Promise((resolve, reject) => {
-        const uploadStream = cloudinary.uploader.upload_stream(
-          {
-            resource_type: 'video',
-            folder: 'sparkling_events_services',
-            transformation: [
-              { quality: 'auto', fetch_format: 'auto' },
-            ],
-          },
-          (error, result) => {
-            if (error) reject(error);
-            else resolve(result);
-          }
-        );
-        uploadStream.end(req.file.buffer);
-      });
-      videoUrl = uploadResult.secure_url;
-      publicId = uploadResult.public_id;
     }
 
     const isVisibleBool = is_visible === 'false' ? false : true;
 
     const result = await pool.query(
       'INSERT INTO services (name, price, description, video_url, public_id, is_visible) VALUES ($1, $2, $3, $4, $5, $6) RETURNING *',
-      [name, price, description || '', videoUrl, publicId, isVisibleBool]
+      [name, price, description || '', video_url || null, public_id || null, isVisibleBool]
     );
 
     res.status(201).json({ success: true, service: result.rows[0] });
@@ -382,11 +369,11 @@ app.post('/api/admin/services', authMiddleware, upload.single('video'), async (r
   }
 });
 
-// Edit a service (protected) - supports optional video file or removal of video
-app.put('/api/admin/services/:id', authMiddleware, upload.single('video'), async (req, res) => {
+// Edit a service (protected) - accepts video URL and public ID from direct upload
+app.put('/api/admin/services/:id', authMiddleware, async (req, res) => {
   try {
     const { id } = req.params;
-    const { name, price, description, is_visible, remove_video } = req.body;
+    const { name, price, description, is_visible, remove_video, video_url, public_id } = req.body;
 
     if (!name || !price) {
       return res.status(400).json({ error: 'Name and price are required' });
@@ -399,58 +386,41 @@ app.put('/api/admin/services/:id', authMiddleware, upload.single('video'), async
     }
     const currentService = serviceCheck.rows[0];
 
-    let videoUrl = currentService.video_url;
-    let publicId = currentService.public_id;
+    let finalVideoUrl = currentService.video_url;
+    let finalPublicId = currentService.public_id;
 
     // Handle video removal
     if (remove_video === 'true') {
-      if (publicId) {
+      if (finalPublicId) {
         try {
-          await cloudinary.uploader.destroy(publicId, { resource_type: 'video' });
+          await cloudinary.uploader.destroy(finalPublicId, { resource_type: 'video' });
         } catch (cErr) {
           console.warn('Cloudinary delete warning during update:', cErr.message);
         }
       }
-      videoUrl = null;
-      publicId = null;
+      finalVideoUrl = null;
+      finalPublicId = null;
     }
 
-    // Handle new video upload
-    if (req.file) {
+    // If new video details are provided
+    if (video_url && public_id) {
       // Delete old video if it exists
-      if (publicId) {
+      if (currentService.public_id && currentService.public_id !== public_id) {
         try {
-          await cloudinary.uploader.destroy(publicId, { resource_type: 'video' });
+          await cloudinary.uploader.destroy(currentService.public_id, { resource_type: 'video' });
         } catch (cErr) {
           console.warn('Cloudinary delete warning during update:', cErr.message);
         }
       }
-
-      const uploadResult = await new Promise((resolve, reject) => {
-        const uploadStream = cloudinary.uploader.upload_stream(
-          {
-            resource_type: 'video',
-            folder: 'sparkling_events_services',
-            transformation: [
-              { quality: 'auto', fetch_format: 'auto' },
-            ],
-          },
-          (error, result) => {
-            if (error) reject(error);
-            else resolve(result);
-          }
-        );
-        uploadStream.end(req.file.buffer);
-      });
-      videoUrl = uploadResult.secure_url;
-      publicId = uploadResult.public_id;
+      finalVideoUrl = video_url;
+      finalPublicId = public_id;
     }
 
     const isVisibleBool = is_visible === 'false' ? false : true;
 
     const result = await pool.query(
       'UPDATE services SET name = $1, price = $2, description = $3, video_url = $4, public_id = $5, is_visible = $6 WHERE id = $7 RETURNING *',
-      [name, price, description || '', videoUrl, publicId, isVisibleBool, id]
+      [name, price, description || '', finalVideoUrl, finalPublicId, isVisibleBool, id]
     );
 
     res.json({ success: true, service: result.rows[0] });
@@ -505,31 +475,12 @@ app.get('/api/admin/slider-images', authMiddleware, async (req, res) => {
 });
 
 // Upload new slider image (admin)
-app.post('/api/admin/slider-images', authMiddleware, uploadImage.single('image'), async (req, res) => {
+app.post('/api/admin/slider-images', authMiddleware, async (req, res) => {
   try {
-    const { title, display_order, is_active } = req.body;
-    let imageUrl = '';
-    let publicId = '';
-
-    if (req.file) {
-      const uploadResult = await new Promise((resolve, reject) => {
-        const uploadStream = cloudinary.uploader.upload_stream(
-          {
-            resource_type: 'image',
-            folder: 'sparkling_events_slider',
-            transformation: [{ quality: 'auto', fetch_format: 'auto' }],
-          },
-          (error, result) => {
-            if (error) reject(error);
-            else resolve(result);
-          }
-        );
-        uploadStream.end(req.file.buffer);
-      });
-      imageUrl = uploadResult.secure_url;
-      publicId = uploadResult.public_id;
-    } else {
-      return res.status(400).json({ error: 'Image file is required' });
+    const { title, display_order, is_active, image_url, public_id } = req.body;
+    
+    if (!image_url || !public_id) {
+      return res.status(400).json({ error: 'Image URL and public ID are required' });
     }
 
     const isActiveBool = is_active === 'false' ? false : true;
@@ -537,64 +488,49 @@ app.post('/api/admin/slider-images', authMiddleware, uploadImage.single('image')
 
     const result = await pool.query(
       'INSERT INTO slider_images (title, image_url, public_id, display_order, is_active) VALUES ($1, $2, $3, $4, $5) RETURNING *',
-      [title || '', imageUrl, publicId, order, isActiveBool]
+      [title || '', image_url, public_id, order, isActiveBool]
     );
 
     res.status(201).json({ success: true, image: result.rows[0] });
   } catch (err) {
-    console.error('Error uploading slider image:', err.message);
-    res.status(500).json({ error: 'Failed to upload slider image' });
+    console.error('Error saving slider image metadata:', err.message);
+    res.status(500).json({ error: 'Failed to save slider image' });
   }
 });
 
 // Update slider image (admin)
-app.put('/api/admin/slider-images/:id', authMiddleware, uploadImage.single('image'), async (req, res) => {
+app.put('/api/admin/slider-images/:id', authMiddleware, async (req, res) => {
   try {
     const { id } = req.params;
-    const { title, display_order, is_active } = req.body;
+    const { title, display_order, is_active, image_url, public_id } = req.body;
 
     const existing = await pool.query('SELECT * FROM slider_images WHERE id = $1', [id]);
     if (existing.rows.length === 0) {
       return res.status(404).json({ error: 'Slider image not found' });
     }
 
-    let imageUrl = existing.rows[0].image_url;
-    let publicId = existing.rows[0].public_id;
+    let finalImageUrl = existing.rows[0].image_url;
+    let finalPublicId = existing.rows[0].public_id;
 
-    if (req.file) {
+    if (image_url && public_id) {
       // Delete old image from Cloudinary if it has a public_id
-      if (publicId) {
+      if (finalPublicId && finalPublicId !== public_id) {
         try {
-          await cloudinary.uploader.destroy(publicId, { resource_type: 'image' });
+          await cloudinary.uploader.destroy(finalPublicId, { resource_type: 'image' });
         } catch (cErr) {
           console.warn('Cloudinary delete warning:', cErr.message);
         }
       }
-
-      const uploadResult = await new Promise((resolve, reject) => {
-        const uploadStream = cloudinary.uploader.upload_stream(
-          {
-            resource_type: 'image',
-            folder: 'sparkling_events_slider',
-            transformation: [{ quality: 'auto', fetch_format: 'auto' }],
-          },
-          (error, result) => {
-            if (error) reject(error);
-            else resolve(result);
-          }
-        );
-        uploadStream.end(req.file.buffer);
-      });
-      imageUrl = uploadResult.secure_url;
-      publicId = uploadResult.public_id;
+      finalImageUrl = image_url;
+      finalPublicId = public_id;
     }
 
     const isActiveBool = is_active === 'false' ? false : true;
-    const order = parseInt(display_order) || existing.rows[0].display_order;
+    const order = display_order !== undefined ? parseInt(display_order) : existing.rows[0].display_order;
 
     const result = await pool.query(
       'UPDATE slider_images SET title = $1, image_url = $2, public_id = $3, display_order = $4, is_active = $5 WHERE id = $6 RETURNING *',
-      [title !== undefined ? title : existing.rows[0].title, imageUrl, publicId, order, isActiveBool, id]
+      [title !== undefined ? title : existing.rows[0].title, finalImageUrl, finalPublicId, order, isActiveBool, id]
     );
 
     res.json({ success: true, image: result.rows[0] });
@@ -646,34 +582,12 @@ app.get('/api/admin/testimonials', authMiddleware, async (req, res) => {
 });
 
 // Create testimonial (admin)
-app.post('/api/admin/testimonials', authMiddleware, uploadImage.single('image'), async (req, res) => {
+app.post('/api/admin/testimonials', authMiddleware, async (req, res) => {
   try {
-    const { client_name, designation, message, rating, is_visible } = req.body;
+    const { client_name, designation, message, rating, is_visible, image_url, public_id } = req.body;
 
     if (!client_name || !message) {
       return res.status(400).json({ error: 'Client name and message are required' });
-    }
-
-    let imageUrl = null;
-    let publicId = null;
-
-    if (req.file) {
-      const uploadResult = await new Promise((resolve, reject) => {
-        const uploadStream = cloudinary.uploader.upload_stream(
-          {
-            resource_type: 'image',
-            folder: 'sparkling_events_testimonials',
-            transformation: [{ width: 200, height: 200, crop: 'fill', gravity: 'face' }, { quality: 'auto' }],
-          },
-          (error, result) => {
-            if (error) reject(error);
-            else resolve(result);
-          }
-        );
-        uploadStream.end(req.file.buffer);
-      });
-      imageUrl = uploadResult.secure_url;
-      publicId = uploadResult.public_id;
     }
 
     const isVisibleBool = is_visible === 'false' ? false : true;
@@ -681,7 +595,7 @@ app.post('/api/admin/testimonials', authMiddleware, uploadImage.single('image'),
 
     const result = await pool.query(
       'INSERT INTO testimonials (client_name, designation, message, rating, image_url, public_id, is_visible) VALUES ($1, $2, $3, $4, $5, $6, $7) RETURNING *',
-      [client_name, designation || '', message, ratingNum, imageUrl, publicId, isVisibleBool]
+      [client_name, designation || '', message, ratingNum, image_url || null, public_id || null, isVisibleBool]
     );
 
     res.status(201).json({ success: true, testimonial: result.rows[0] });
@@ -692,10 +606,10 @@ app.post('/api/admin/testimonials', authMiddleware, uploadImage.single('image'),
 });
 
 // Update testimonial (admin)
-app.put('/api/admin/testimonials/:id', authMiddleware, uploadImage.single('image'), async (req, res) => {
+app.put('/api/admin/testimonials/:id', authMiddleware, async (req, res) => {
   try {
     const { id } = req.params;
-    const { client_name, designation, message, rating, is_visible, remove_image } = req.body;
+    const { client_name, designation, message, rating, is_visible, remove_image, image_url, public_id } = req.body;
 
     if (!client_name || !message) {
       return res.status(400).json({ error: 'Client name and message are required' });
@@ -706,48 +620,33 @@ app.put('/api/admin/testimonials/:id', authMiddleware, uploadImage.single('image
       return res.status(404).json({ error: 'Testimonial not found' });
     }
 
-    let imageUrl = existing.rows[0].image_url;
-    let publicId = existing.rows[0].public_id;
+    let finalImageUrl = existing.rows[0].image_url;
+    let finalPublicId = existing.rows[0].public_id;
 
     // Handle image removal
     if (remove_image === 'true') {
-      if (publicId) {
+      if (finalPublicId) {
         try {
-          await cloudinary.uploader.destroy(publicId, { resource_type: 'image' });
+          await cloudinary.uploader.destroy(finalPublicId, { resource_type: 'image' });
         } catch (cErr) {
           console.warn('Cloudinary delete warning:', cErr.message);
         }
       }
-      imageUrl = null;
-      publicId = null;
+      finalImageUrl = null;
+      finalPublicId = null;
     }
 
-    // Handle new image upload
-    if (req.file) {
-      if (publicId) {
+    // Handle new image upload metadata
+    if (image_url && public_id) {
+      if (existing.rows[0].public_id && existing.rows[0].public_id !== public_id) {
         try {
-          await cloudinary.uploader.destroy(publicId, { resource_type: 'image' });
+          await cloudinary.uploader.destroy(existing.rows[0].public_id, { resource_type: 'image' });
         } catch (cErr) {
           console.warn('Cloudinary delete warning:', cErr.message);
         }
       }
-
-      const uploadResult = await new Promise((resolve, reject) => {
-        const uploadStream = cloudinary.uploader.upload_stream(
-          {
-            resource_type: 'image',
-            folder: 'sparkling_events_testimonials',
-            transformation: [{ width: 200, height: 200, crop: 'fill', gravity: 'face' }, { quality: 'auto' }],
-          },
-          (error, result) => {
-            if (error) reject(error);
-            else resolve(result);
-          }
-        );
-        uploadStream.end(req.file.buffer);
-      });
-      imageUrl = uploadResult.secure_url;
-      publicId = uploadResult.public_id;
+      finalImageUrl = image_url;
+      finalPublicId = public_id;
     }
 
     const isVisibleBool = is_visible === 'false' ? false : true;
@@ -755,7 +654,7 @@ app.put('/api/admin/testimonials/:id', authMiddleware, uploadImage.single('image
 
     const result = await pool.query(
       'UPDATE testimonials SET client_name = $1, designation = $2, message = $3, rating = $4, image_url = $5, public_id = $6, is_visible = $7 WHERE id = $8 RETURNING *',
-      [client_name, designation || '', message, ratingNum, imageUrl, publicId, isVisibleBool, id]
+      [client_name, designation || '', message, ratingNum, finalImageUrl, finalPublicId, isVisibleBool, id]
     );
 
     res.json({ success: true, testimonial: result.rows[0] });
@@ -818,31 +717,12 @@ app.get('/api/admin/grid-images', authMiddleware, async (req, res) => {
 });
 
 // Upload new grid image (admin)
-app.post('/api/admin/grid-images', authMiddleware, uploadImage.single('image'), async (req, res) => {
+app.post('/api/admin/grid-images', authMiddleware, async (req, res) => {
   try {
-    const { col_index, display_order } = req.body;
-    let imageUrl = '';
-    let publicId = '';
+    const { col_index, display_order, image_url, public_id } = req.body;
 
-    if (req.file) {
-      const uploadResult = await new Promise((resolve, reject) => {
-        const uploadStream = cloudinary.uploader.upload_stream(
-          {
-            resource_type: 'image',
-            folder: 'sparkling_events_grid',
-            transformation: [{ quality: 'auto', fetch_format: 'auto' }],
-          },
-          (error, result) => {
-            if (error) reject(error);
-            else resolve(result);
-          }
-        );
-        uploadStream.end(req.file.buffer);
-      });
-      imageUrl = uploadResult.secure_url;
-      publicId = uploadResult.public_id;
-    } else {
-      return res.status(400).json({ error: 'Image file is required' });
+    if (!image_url || !public_id) {
+      return res.status(400).json({ error: 'Image URL and public ID are required' });
     }
 
     const colIndexVal = parseInt(col_index) || 1;
@@ -850,7 +730,7 @@ app.post('/api/admin/grid-images', authMiddleware, uploadImage.single('image'), 
 
     const result = await pool.query(
       'INSERT INTO grid_images (image_url, public_id, col_index, display_order) VALUES ($1, $2, $3, $4) RETURNING *',
-      [imageUrl, publicId, colIndexVal, orderVal]
+      [image_url, public_id, colIndexVal, orderVal]
     );
 
     res.status(201).json({ success: true, image: result.rows[0] });
@@ -861,44 +741,29 @@ app.post('/api/admin/grid-images', authMiddleware, uploadImage.single('image'), 
 });
 
 // Update grid image (admin)
-app.put('/api/admin/grid-images/:id', authMiddleware, uploadImage.single('image'), async (req, res) => {
+app.put('/api/admin/grid-images/:id', authMiddleware, async (req, res) => {
   try {
     const { id } = req.params;
-    const { col_index, display_order } = req.body;
+    const { col_index, display_order, image_url, public_id } = req.body;
 
     const existing = await pool.query('SELECT * FROM grid_images WHERE id = $1', [id]);
     if (existing.rows.length === 0) {
       return res.status(404).json({ error: 'Grid image not found' });
     }
 
-    let imageUrl = existing.rows[0].image_url;
-    let publicId = existing.rows[0].public_id;
+    let finalImageUrl = existing.rows[0].image_url;
+    let finalPublicId = existing.rows[0].public_id;
 
-    if (req.file) {
-      if (publicId) {
+    if (image_url && public_id) {
+      if (finalPublicId && finalPublicId !== public_id) {
         try {
-          await cloudinary.uploader.destroy(publicId, { resource_type: 'image' });
+          await cloudinary.uploader.destroy(finalPublicId, { resource_type: 'image' });
         } catch (cErr) {
           console.warn('Cloudinary delete warning:', cErr.message);
         }
       }
-
-      const uploadResult = await new Promise((resolve, reject) => {
-        const uploadStream = cloudinary.uploader.upload_stream(
-          {
-            resource_type: 'image',
-            folder: 'sparkling_events_grid',
-            transformation: [{ quality: 'auto', fetch_format: 'auto' }],
-          },
-          (error, result) => {
-            if (error) reject(error);
-            else resolve(result);
-          }
-        );
-        uploadStream.end(req.file.buffer);
-      });
-      imageUrl = uploadResult.secure_url;
-      publicId = uploadResult.public_id;
+      finalImageUrl = image_url;
+      finalPublicId = public_id;
     }
 
     const colIndexVal = col_index !== undefined ? parseInt(col_index) : existing.rows[0].col_index;
@@ -906,7 +771,7 @@ app.put('/api/admin/grid-images/:id', authMiddleware, uploadImage.single('image'
 
     const result = await pool.query(
       'UPDATE grid_images SET image_url = $1, public_id = $2, col_index = $3, display_order = $4 WHERE id = $5 RETURNING *',
-      [imageUrl, publicId, colIndexVal, orderVal, id]
+      [finalImageUrl, finalPublicId, colIndexVal, orderVal, id]
     );
 
     res.json({ success: true, image: result.rows[0] });
