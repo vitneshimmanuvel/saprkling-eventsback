@@ -26,7 +26,7 @@ cloudinary.config({
   api_secret: process.env.CLOUDINARY_API_SECRET,
 });
 
-// Multer config for file uploads (store in memory temporarily)
+// Multer config for file uploads (store in memory temporarily)ffff
 const storage = multer.memoryStorage();
 const upload = multer({
   storage,
